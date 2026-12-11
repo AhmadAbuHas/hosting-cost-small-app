@@ -43,3 +43,6 @@ next-env.d.ts
 
 # local development store (STORAGE_DRIVER=file)
 /.data/
+
+.vercel
+.env*

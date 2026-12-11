@@ -1,6 +1,8 @@
 import "server-only";
 import { cookies } from "next/headers";
-import { SESSION_COOKIE, SESSION_MAX_AGE, signSession, verifySession, type SessionClaims } from "./token";
+import { SESSION_COOKIE, sessionCookieOptions, signSession, verifySession, type SessionClaims } from "./token";
+
+export { cookieSecure } from "./token";
 
 export async function getSession(): Promise<SessionClaims | null> {
   const store = await cookies();
@@ -20,20 +22,10 @@ export async function requireSession(): Promise<SessionClaims> {
   return session;
 }
 
-export function cookieSecure(): boolean {
-  return process.env.NODE_ENV === "production" && process.env.INSECURE_COOKIES !== "1";
-}
-
 export async function startSession(method: SessionClaims["amr"]) {
   const token = await signSession(method);
   const store = await cookies();
-  store.set(SESSION_COOKIE, token, {
-    httpOnly: true,
-    secure: cookieSecure(),
-    sameSite: "lax",
-    path: "/",
-    maxAge: SESSION_MAX_AGE,
-  });
+  store.set(SESSION_COOKIE, token, sessionCookieOptions());
 }
 
 export async function endSession() {
