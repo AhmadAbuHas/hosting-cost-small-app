@@ -4,10 +4,9 @@ import { redirect } from "next/navigation";
 import { updateTag } from "next/cache";
 import { endSession, requireSession } from "@/lib/auth/session";
 import { cents } from "@/lib/format";
+import { parseLive } from "@/lib/live";
 import { samePeriodStart } from "@/lib/periods";
-import { getRailwayContext, RAILWAY_TAG } from "@/lib/railway";
-import { getSnapshotFresh, STORE_TAG, writeStore, type AppRow } from "@/lib/store";
-import { syncLedger } from "@/lib/sync";
+import { getSnapshotFresh, STORE_TAG, writeStore, type AppRow, type Snapshot } from "@/lib/store";
 
 export type ActionResult = { ok: true } | { ok: false; error: string };
 
@@ -24,11 +23,15 @@ async function guarded(fn: () => Promise<void>): Promise<ActionResult> {
 
 const now = () => new Date().toISOString();
 
+/** Railway project as last saved in the sheet (no call to Railway). */
+function savedProject(snapshot: Snapshot, projectId: string) {
+  return parseLive(snapshot.live?.data)?.ctx.projects.find((p) => p.id === projectId);
+}
+
 async function appRowBase(projectId: string): Promise<Partial<AppRow>> {
   const snapshot = await getSnapshotFresh();
   if (snapshot.apps.some((a) => a.project_id === projectId)) return { project_id: projectId, updated_at: now() };
-  const ctx = await getRailwayContext();
-  const project = ctx.projects.find((p) => p.id === projectId);
+  const project = savedProject(snapshot, projectId);
   if (!project) throw new Error("Unknown project");
   return { project_id: projectId, name: project.name, billable_envs: "all", hidden: "", client_name: "", created_at: now(), updated_at: now() };
 }
@@ -89,8 +92,7 @@ export async function assignGap(periodStart: string, projectId: string, amount: 
     const invoice = snapshot.invoices.find((i) => samePeriodStart(i.period_start, periodStart));
     if (!invoice) throw new Error("That period isn't locked yet.");
     const row = snapshot.periods.find((r) => r.project_id === projectId && samePeriodStart(r.period_start, periodStart));
-    const ctx = await getRailwayContext();
-    const name = ctx.projects.find((p) => p.id === projectId)?.name ?? row?.app_name ?? "";
+    const name = savedProject(snapshot, projectId)?.name ?? row?.app_name ?? snapshot.apps.find((a) => a.project_id === projectId)?.name ?? "";
     await writeStore([
       {
         action: "upsert",
@@ -138,23 +140,8 @@ export async function removePasskey(credentialId: string): Promise<ActionResult>
   });
 }
 
-export async function refreshData(): Promise<ActionResult> {
-  await requireSession();
-  updateTag(RAILWAY_TAG);
-  updateTag(STORE_TAG);
-  return { ok: true };
-}
-
-export async function syncNow(): Promise<ActionResult> {
-  await requireSession();
-  try {
-    await syncLedger();
-    updateTag(STORE_TAG);
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, error: (err as Error).message };
-  }
-}
+// Refreshing from Railway is a Route Handler (app/api/refresh), not an action: actions from one
+// page run one after another, so a 20-second refresh would hold up "Mark paid".
 
 export async function signOut() {
   await endSession();

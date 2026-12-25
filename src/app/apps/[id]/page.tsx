@@ -4,14 +4,15 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowLeft } from "@phosphor-icons/react/ssr";
 import { BillableToggles, ClientNameField, VisibilityControl } from "@/components/app-settings";
+import { FirstLoad, LiveStatusLine } from "@/components/live-status";
 import { LoadError } from "@/components/load-error";
 import { PaymentControl } from "@/components/payment-control";
 import { Shell } from "@/components/shell";
 import { Money, Pill, SectionTitle, Skeleton } from "@/components/ui";
 import { requirePageSession } from "@/lib/auth/guard";
 import { money, periodRange } from "@/lib/format";
-import { getLedger, type AppView, type EnvCost } from "@/lib/ledger";
-import { RailwayError } from "@/lib/railway";
+import { getLedger, type AppView, type EnvCost, type LedgerResult } from "@/lib/ledger";
+import { StoreError } from "@/lib/store";
 
 export const metadata: Metadata = { title: "App" };
 
@@ -44,16 +45,17 @@ function envRows(app: AppView): { id: string; name: string; cost: number; servic
 async function AppDetail({ params }: { params: PageProps<"/apps/[id]">["params"] }) {
   const { id } = await params;
   await requirePageSession();
-  let ledger;
+  let result: LedgerResult;
   try {
-    ledger = await getLedger();
+    result = await getLedger();
   } catch (err) {
-    if (err instanceof RailwayError) return <LoadError title="Railway didn't answer" message={err.message} />;
+    if (err instanceof StoreError) return <LoadError title="Google Sheet didn't answer" message={err.message} />;
     throw err;
   }
+  const { ledger, live } = result;
+  if (!ledger) return <FirstLoad live={live} />;
   const app = ledger.apps.find((a) => a.id === id);
   if (!app) notFound();
-  const storageOk = ledger.storage.ok;
   const envs = envRows(app);
 
   return (
@@ -69,16 +71,17 @@ async function AppDetail({ params }: { params: PageProps<"/apps/[id]">["params"]
           <Stat label="All time" value={app.totals.cost} note={`${money(app.totals.paid)} collected`} />
           <Stat label="Client owes" value={app.totals.owed} owed={app.totals.owed > 0.004} />
         </dl>
+        <LiveStatusLine live={live} className="mt-3" />
       </section>
 
       <section className="max-w-xl">
-        <ClientNameField projectId={app.id} initial={app.clientName} disabled={!storageOk} />
+        <ClientNameField projectId={app.id} initial={app.clientName} />
       </section>
 
       <section>
         <SectionTitle aside={periodRange(app.current.start, app.current.end)}>Billed to the client</SectionTitle>
         {envs.length ? (
-          <BillableToggles projectId={app.id} envs={envs} setting={app.billable} disabled={!storageOk} />
+          <BillableToggles projectId={app.id} envs={envs} setting={app.billable} />
         ) : (
           <p className="text-sm text-muted">This project has no environments on Railway.</p>
         )}
@@ -117,7 +120,6 @@ async function AppDetail({ params }: { params: PageProps<"/apps/[id]">["params"]
                   clientShare={p.clientShare}
                   paid={p.paid}
                   owed={p.owed}
-                  disabled={!storageOk}
                 />
               ) : null}
             </li>
@@ -127,8 +129,10 @@ async function AppDetail({ params }: { params: PageProps<"/apps/[id]">["params"]
 
       <section>
         <SectionTitle>On the dashboard</SectionTitle>
-        <VisibilityControl projectId={app.id} value={app.visibility} disabled={!storageOk} />
-        <p className="mt-2 text-[13px] text-muted">Auto hides apps that have never cost anything.</p>
+        <VisibilityControl projectId={app.id} value={app.visibility} />
+        <p className="mt-2 text-[13px] text-muted">
+          Auto hides apps that have never cost anything, and deleted ones once nothing is running or owed.
+        </p>
       </section>
     </div>
   );

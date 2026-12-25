@@ -3,9 +3,10 @@
 import { useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowClockwise } from "@phosphor-icons/react";
-import { refreshData } from "@/app/actions";
+import { requestRefresh } from "./live-status";
 import { buttonClass, cx } from "./ui";
 
+/** Asks Railway right away. The numbers on screen stay until new ones arrive. */
 export function RefreshButton() {
   const router = useRouter();
   const [pending, start] = useTransition();
@@ -18,12 +19,12 @@ export function RefreshButton() {
       disabled={pending}
       onClick={() =>
         start(async () => {
-          await refreshData();
+          await requestRefresh(true);
           router.refresh();
         })
       }
     >
-      <ArrowClockwise size={20} className={cx(pending && "animate-spin")} />
+      <ArrowClockwise size={20} className={cx(pending && "motion-safe:animate-spin")} />
     </button>
   );
 }

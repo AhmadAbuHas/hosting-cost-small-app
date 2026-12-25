@@ -1,16 +1,9 @@
 import "server-only";
 import { cents } from "./format";
 import { env } from "./env";
+import { FRESH_FOR_MS, parseLive, type LiveData, type LiveStatus } from "./live";
 import { liveState, samePeriodStart, trackedPeriods, type Period } from "./periods";
-import {
-  getEstimates,
-  getRailwayContext,
-  getUsage,
-  invoiceTotalFor,
-  type RailwayContext,
-  type RailwayProject,
-  type UsageLine,
-} from "./railway";
+import { invoiceTotalFor, type RailwayProject, type UsageLine } from "./railway";
 import { getSnapshot, type AppRow, type InvoiceRow, type PeriodRow, type Snapshot } from "./store";
 
 export type ServiceCost = { name: string; cost: number };
@@ -42,6 +35,7 @@ export type AppView = {
   id: string;
   name: string;
   clientName: string;
+  /** Deleted on Railway, but it cost something since tracking started, so it stays. */
   deleted: boolean;
   visibility: Visibility;
   hidden: boolean;
@@ -73,10 +67,12 @@ export type Ledger = {
   apps: AppView[];
   totals: { cost: number; clientShare: number; collected: number; owed: number; running: number };
   invoices: InvoiceView[];
-  storage: { ok: true; driver: string } | { ok: false; driver: string; error: string };
-  needsSync: boolean;
-  generatedAt: string;
+  /** A period is due to lock, or a pending invoice has arrived on Railway. */
+  needsLock: boolean;
 };
+
+/** No ledger until the first refresh has saved Railway's numbers. */
+export type LedgerResult = { ledger: Ledger | null; live: LiveStatus };
 
 export function parseBillable(value: string): BillableSetting {
   const v = value.trim();
@@ -188,16 +184,9 @@ function invoiceView(period: Period, row: InvoiceRow, periodRows: PeriodRow[]): 
   };
 }
 
-type Inputs = {
-  ctx: RailwayContext;
-  snapshot: Snapshot;
-  storage: Ledger["storage"];
-  estimates: Record<string, number>;
-  usage: Map<string, UsageLine[]>;
-  now: number;
-};
-
-export function buildLedger({ ctx, snapshot, storage, estimates, usage, now }: Inputs): Ledger {
+export function buildLedger(live: LiveData, snapshot: Snapshot, now: number): Ledger {
+  const { ctx, estimates } = live;
+  const usage = new Map(Object.entries(live.usage));
   const current = ctx.billingPeriod;
   const trackingStart = env.trackingStart ?? current.start;
   const periods = trackedPeriods(current, trackingStart);
@@ -210,9 +199,9 @@ export function buildLedger({ ctx, snapshot, storage, estimates, usage, now }: I
   const finalPeriods = new Set(
     periods.filter((p) => snapshot.invoices.some((i) => samePeriodStart(i.period_start, p.start))).map((p) => p.start),
   );
-  let needsSync = false;
+  let needsLock = false;
 
-  const apps: AppView[] = [...ids].map((id) => {
+  const apps: AppView[] = [...ids].flatMap((id) => {
     const project = projects.get(id);
     const row: AppRow | undefined = appRows.get(id);
     const setting = parseBillable(row?.billable_envs ?? "all");
@@ -235,13 +224,18 @@ export function buildLedger({ ctx, snapshot, storage, estimates, usage, now }: I
     };
     const currentView = views[0];
     const empty = totals.cost < 0.005 && Math.abs(totals.owed) < 0.005 && totals.paid < 0.005;
-    const hidden = visibility === "hidden" || (visibility === "auto" && empty);
+    const deleted = !project || Boolean(project.deletedAt);
+    // Deleted on Railway and never cost anything since tracking started: not an app any more.
+    if (deleted && empty) return [];
+    // Deleted with history: shown while it still costs or is owed, then it steps aside.
+    const quiet = empty || (deleted && currentView.cost < 0.005 && Math.abs(totals.owed) < 0.005);
+    const hidden = visibility === "hidden" || (visibility === "auto" && quiet);
 
     return {
       id,
       name: project?.name ?? (row?.name || "Unknown project"),
       clientName: row?.client_name ?? "",
-      deleted: !project || Boolean(project.deletedAt),
+      deleted,
       visibility,
       hidden,
       billable: setting,
@@ -259,12 +253,12 @@ export function buildLedger({ ctx, snapshot, storage, estimates, usage, now }: I
   const invoices: InvoiceView[] = [];
   for (const p of periods) {
     if (!finalPeriods.has(p.start)) {
-      if (liveState(p, now) === "lockable") needsSync = true;
+      if (liveState(p, now) === "lockable") needsLock = true;
       continue;
     }
     const row = snapshot.invoices.find((i) => samePeriodStart(i.period_start, p.start))!;
     const view = invoiceView(p, row, snapshot.periods.filter((r) => samePeriodStart(r.period_start, p.start)));
-    if (view.status === "pending" && invoiceTotalFor(ctx.invoices, p) !== null) needsSync = true;
+    if (view.status === "pending" && invoiceTotalFor(ctx.invoices, p) !== null) needsLock = true;
     invoices.push(view);
   }
   invoices.reverse();
@@ -282,37 +276,28 @@ export function buildLedger({ ctx, snapshot, storage, estimates, usage, now }: I
       running: sum(apps, (a) => a.current.cost),
     },
     invoices,
-    storage,
-    needsSync: needsSync && storage.ok,
-    generatedAt: new Date(now).toISOString(),
+    needsLock,
   };
 }
 
-/** Loads Railway + the sheet and builds the full ledger. Railway errors throw; sheet errors degrade. */
-export async function getLedger(): Promise<Ledger> {
+/**
+ * Builds the ledger from the sheet alone: Railway's numbers come from the copy lib/refresh.ts
+ * keeps there, so this never calls Railway. Sheet errors throw (StoreError).
+ */
+export async function getLedger(): Promise<LedgerResult> {
   const now = Date.now();
-  const [ctx, snapshotResult] = await Promise.all([
-    getRailwayContext(),
-    getSnapshot().then(
-      (s) => ({ ok: true as const, s }),
-      (e: Error) => ({ ok: false as const, error: e.message }),
-    ),
-  ]);
-
-  const snapshot: Snapshot = snapshotResult.ok ? snapshotResult.s : { apps: [], periods: [], invoices: [] };
-  const storage: Ledger["storage"] = snapshotResult.ok
-    ? { ok: true, driver: env.storageDriver }
-    : { ok: false, driver: env.storageDriver, error: snapshotResult.error };
-
-  const periods = trackedPeriods(ctx.billingPeriod, env.trackingStart ?? ctx.billingPeriod.start);
-  const livePeriods = periods.filter((p) => !snapshot.invoices.some((i) => samePeriodStart(i.period_start, p.start)));
-  // Railway allows only a handful of concurrent usage queries per token (each measurement counts),
-  // so periods are fetched one after another, newest first, and the projection last.
-  const usage = new Map<string, Awaited<ReturnType<typeof getUsage>>>();
-  for (const p of [...livePeriods].reverse()) {
-    usage.set(p.start, await getUsage(p, liveState(p, now) !== "running"));
-  }
-  const estimates = await getEstimates().catch(() => ({}) as Record<string, number>);
-
-  return buildLedger({ ctx, snapshot, storage, estimates, usage, now });
+  const snapshot = await getSnapshot();
+  const row = snapshot.live;
+  const data = parseLive(row?.data);
+  const fetchedAt = data ? data.fetchedAt : null;
+  const live: LiveStatus = {
+    checkedAt: new Date(now).toISOString(),
+    fetchedAt,
+    blockedUntil: row?.blocked_until && Date.parse(row.blocked_until) > now ? row.blocked_until : null,
+    stale: !fetchedAt || now - Date.parse(fetchedAt) > FRESH_FOR_MS,
+    needsLock: false,
+  };
+  if (!data) return { ledger: null, live };
+  const ledger = buildLedger(data, snapshot, now);
+  return { ledger, live: { ...live, needsLock: ledger.needsLock } };
 }

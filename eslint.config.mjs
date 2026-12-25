@@ -7,8 +7,9 @@ const eslintConfig = defineConfig([
   ...nextTs,
   {
     rules: {
-      // Cache-key arguments are named with a leading underscore on purpose.
-      "@typescript-eslint/no-unused-vars": ["warn", { argsIgnorePattern: "^_" }],
+      // Cache-key arguments are named with a leading underscore on purpose, and `{ data: _, ...rest }`
+      // is how a field gets dropped from a row.
+      "@typescript-eslint/no-unused-vars": ["warn", { argsIgnorePattern: "^_", ignoreRestSiblings: true }],
     },
   },
   // Override default ignores of eslint-config-next.

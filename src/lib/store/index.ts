@@ -3,7 +3,7 @@ import { unstable_cache } from "next/cache";
 import { env } from "../env";
 import { fileDriver } from "./file";
 import { sheetsDriver } from "./sheets";
-import type { AppRow, CredentialRow, InvoiceRow, PeriodRow, Snapshot, StoreDriver, WriteOp } from "./types";
+import type { AppRow, CredentialRow, InvoiceRow, LeaseResult, LiveRow, PeriodRow, Snapshot, StoreDriver, WriteOp } from "./types";
 
 export * from "./types";
 
@@ -81,12 +81,28 @@ function normalizeCredential(r: Record<string, unknown>): CredentialRow {
   };
 }
 
+function normalizeLive(r: Record<string, unknown>): LiveRow {
+  return {
+    key: str(r.key),
+    data: str(r.data),
+    fetched_at: str(r.fetched_at),
+    blocked_until: str(r.blocked_until),
+    lease_until: str(r.lease_until),
+    updated_at: str(r.updated_at),
+  };
+}
+
+/** The one row of the _live tab that holds the Railway numbers. */
+export const LIVE_KEY = "railway";
+
 async function readSnapshot(): Promise<Snapshot> {
-  const data = await driver().list(["apps", "periods", "invoices"]);
+  const data = await driver().list(["apps", "periods", "invoices", "_live"]);
+  const live = data._live.map((r) => normalizeLive(r as never)).find((r) => r.key === LIVE_KEY) ?? null;
   return {
     apps: data.apps.map((r) => normalizeApp(r as never)).filter((r) => r.project_id),
     periods: data.periods.map((r) => normalizePeriod(r as never)).filter((r) => r.project_id && r.period_start),
     invoices: data.invoices.map((r) => normalizeInvoice(r as never)).filter((r) => r.period_start),
+    live,
   };
 }
 
@@ -101,7 +117,7 @@ function scope(): string {
 }
 
 // Sheet reads take a second or two, so they are cached; every write invalidates STORE_TAG.
-const cachedSnapshot = unstable_cache((_scope: string) => readSnapshot(), ["store-snapshot-v2"], {
+const cachedSnapshot = unstable_cache((_scope: string) => readSnapshot(), ["store-snapshot-v3"], {
   revalidate: 300,
   tags: [STORE_TAG],
 });
@@ -119,4 +135,12 @@ export const getCredentialsFresh = readCredentials;
 
 export function writeStore(ops: WriteOp[]) {
   return driver().write(ops);
+}
+
+/** Claims the Railway refresh for `ms`. Only one refresh runs at a time, across every server instance. */
+export async function takeLease(ms: number): Promise<LeaseResult> {
+  const { acquired, row } = await driver().lease(LIVE_KEY, ms);
+  if (!row) return { acquired, row: null };
+  const { data: _data, ...rest } = normalizeLive(row);
+  return { acquired, row: rest };
 }

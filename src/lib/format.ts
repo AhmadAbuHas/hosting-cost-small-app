@@ -46,3 +46,20 @@ export function percent(part: number, whole: number): number {
   if (whole <= 0) return 0;
   return Math.max(0, Math.min(100, (part / whole) * 100));
 }
+
+/** "just now", "4 min ago", "3 h ago", "2 days ago". */
+export function timeAgo(iso: string, now: number): string {
+  const minutes = Math.floor(Math.max(now - Date.parse(iso), 0) / 60_000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days} ${days === 1 ? "day" : "days"} ago`;
+}
+
+/** "in 2 min", "in under a minute". */
+export function timeUntil(iso: string, now: number): string {
+  const minutes = Math.ceil(Math.max(Date.parse(iso) - now, 0) / 60_000);
+  return minutes <= 1 ? "in a minute" : `in ${minutes} min`;
+}

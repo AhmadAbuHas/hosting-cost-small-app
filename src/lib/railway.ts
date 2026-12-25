@@ -1,7 +1,8 @@
 import "server-only";
-import { unstable_cache } from "next/cache";
 import { env } from "./env";
 import type { Period } from "./periods";
+
+// Only lib/refresh.ts calls Railway. Pages read the copy it keeps in the sheet (lib/live.ts).
 
 const ENDPOINT = "https://backboard.railway.com/graphql/v2";
 
@@ -17,12 +18,30 @@ const RATES: Record<Measurement, number> = {
   BACKUP_USAGE_GB: 0.15 / MINUTES_IN_MONTH,
 };
 
-export const RAILWAY_TAG = "railway";
-
 export class RailwayError extends Error {}
 
 /** Errors worth one more try: network blips, 5xx, and Railway's generic "Problem processing request". */
 class TransientRailwayError extends RailwayError {}
+
+/**
+ * Railway allows 16 concurrent usage queries per token, each measurement counting as one, and
+ * answers "Too many usage queries ... Please retry in 120 seconds" past that. Retrying sooner
+ * only extends the wait, so callers stop and remember `retryAfterSec`.
+ */
+export class RailwayRateLimitError extends RailwayError {
+  constructor(
+    message: string,
+    readonly retryAfterSec: number,
+  ) {
+    super(message);
+  }
+}
+
+function retrySeconds(text: string | null): number {
+  const match = text?.match(/(\d+)\s*(?:s\b|sec|second)/i) ?? text?.match(/^\s*(\d+)\s*$/);
+  const seconds = match ? Number(match[1]) : 120;
+  return Math.min(Math.max(seconds, 10), 600);
+}
 
 async function gqlOnce<T>(query: string, variables: Record<string, unknown>): Promise<T> {
   let res: Response;
@@ -38,11 +57,13 @@ async function gqlOnce<T>(query: string, variables: Record<string, unknown>): Pr
     throw new TransientRailwayError(`Could not reach Railway (${(err as Error).name})`);
   }
   if (res.status === 401 || res.status === 403) throw new RailwayError("Railway rejected the token");
+  if (res.status === 429) throw new RailwayRateLimitError("Railway asked to slow down", retrySeconds(res.headers.get("retry-after")));
   if (res.status >= 500) throw new TransientRailwayError(`Railway API returned ${res.status}`);
   if (!res.ok) throw new RailwayError(`Railway API returned ${res.status}`);
   const json = (await res.json()) as { data?: T; errors?: { message: string }[] };
   if (json.errors?.length) {
     const message = json.errors.map((e) => e.message).join("; ");
+    if (/too many|rate limit/i.test(message)) throw new RailwayRateLimitError(message, retrySeconds(message));
     if (/problem processing request|internal|timeout/i.test(message)) throw new TransientRailwayError(message);
     throw new RailwayError(message);
   }
@@ -80,7 +101,8 @@ export type RailwayContext = {
 
 type Edge<T> = { edges: { node: T }[] };
 
-async function fetchContext(): Promise<RailwayContext> {
+/** Workspace, billing period, invoices and projects (deleted ones too). Not a usage query. */
+export async function fetchContext(): Promise<RailwayContext> {
   const data = await gql<{
     workspace: {
       name: string;
@@ -140,7 +162,9 @@ async function fetchContext(): Promise<RailwayContext> {
 /** One line per project + environment + service, already converted to dollars. */
 export type UsageLine = { projectId: string; environmentId: string; serviceId: string; cost: number };
 
-async function fetchUsage(start: string, end: string): Promise<UsageLine[]> {
+/** Usage for one period. Costs one usage slot per measurement (five), so never run two at once. */
+export async function fetchUsage(period: Period): Promise<UsageLine[]> {
+  const { start, end } = period;
   const data = await gql<{
     usage: { measurement: Measurement; value: number; tags: { projectId: string; environmentId: string; serviceId: string } }[];
   }>(
@@ -169,8 +193,8 @@ async function fetchUsage(start: string, end: string): Promise<UsageLine[]> {
   return [...lines.values()];
 }
 
-/** Projected end-of-period cost per project, from Railway's own estimate. */
-async function fetchEstimates(): Promise<Record<string, number>> {
+/** Projected end-of-period cost per project, from Railway's own estimate. Also five usage slots. */
+export async function fetchEstimates(): Promise<Record<string, number>> {
   const data = await gql<{ estimatedUsage: { measurement: Measurement; estimatedValue: number; projectId: string }[] }>(
     `query Estimate($ws: String!, $m: [MetricMeasurement!]!) {
       estimatedUsage(workspaceId: $ws, measurements: $m, includeDeleted: true) { measurement estimatedValue projectId }
@@ -185,40 +209,6 @@ async function fetchEstimates(): Promise<Record<string, number>> {
   }
   return out;
 }
-
-// Railway's usage API is slow on a cold query (several seconds), so results are cached and
-// shared between requests. The workspace ID is part of every key. The Refresh button and the
-// daily sync invalidate the tag.
-const cachedContext = unstable_cache((_ws: string) => fetchContext(), ["railway-context-v2"], {
-  revalidate: 300,
-  tags: [RAILWAY_TAG],
-});
-const cachedLiveUsage = unstable_cache((_ws: string, start: string, end: string) => fetchUsage(start, end), ["railway-usage-live-v2"], {
-  revalidate: 300,
-  tags: [RAILWAY_TAG],
-});
-const cachedClosedUsage = unstable_cache((_ws: string, start: string, end: string) => fetchUsage(start, end), ["railway-usage-closed-v2"], {
-  revalidate: 3600,
-  tags: [RAILWAY_TAG],
-});
-const cachedEstimates = unstable_cache((_ws: string) => fetchEstimates(), ["railway-estimates-v2"], {
-  revalidate: 300,
-  tags: [RAILWAY_TAG],
-});
-
-export const getRailwayContext = () => cachedContext(env.railwayWorkspaceId);
-
-export function getUsage(period: Period, closed: boolean): Promise<UsageLine[]> {
-  const cached = closed ? cachedClosedUsage : cachedLiveUsage;
-  return cached(env.railwayWorkspaceId, period.start, period.end);
-}
-
-/** Uncached read, used when locking a period so the stored number is the freshest one. */
-export function getUsageFresh(period: Period): Promise<UsageLine[]> {
-  return fetchUsage(period.start, period.end);
-}
-
-export const getEstimates = () => cachedEstimates(env.railwayWorkspaceId);
 
 /** Sum of Railway invoices that fall inside a billing period (several can exist after a plan change). */
 export function invoiceTotalFor(invoices: RailwayInvoice[], period: Period): number | null {

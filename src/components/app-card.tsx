@@ -4,9 +4,9 @@ import type { AppView } from "@/lib/ledger";
 import { money, periodRange } from "@/lib/format";
 import { EnvBar } from "./env-bar";
 import { PaymentControl } from "./payment-control";
-import { Money } from "./ui";
+import { Money, Pill } from "./ui";
 
-export function AppCard({ app, index, storageOk }: { app: AppView; index: number; storageOk: boolean }) {
+export function AppCard({ app, index }: { app: AppView; index: number }) {
   const { current, lastClosed, totals } = app;
   const notBilled = current.cost - current.billable;
   return (
@@ -14,7 +14,10 @@ export function AppCard({ app, index, storageOk }: { app: AppView; index: number
       <Link href={`/apps/${app.id}`} className="group block rounded-t-2xl p-5 pb-4">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <h3 className="truncate text-[17px] font-semibold tracking-tight">{app.name}</h3>
+            <div className="flex min-w-0 items-center gap-2">
+              <h3 className="truncate text-[17px] font-semibold tracking-tight">{app.name}</h3>
+              {app.deleted ? <Pill tone="danger">Deleted</Pill> : null}
+            </div>
             <p className="truncate text-sm text-muted">{app.clientName || "No client set"}</p>
           </div>
           <CaretRight size={18} className="mt-1 shrink-0 text-faint transition-transform duration-200 group-hover:translate-x-0.5" />
@@ -71,7 +74,6 @@ export function AppCard({ app, index, storageOk }: { app: AppView; index: number
                 clientShare={lastClosed.clientShare}
                 paid={lastClosed.paid}
                 owed={lastClosed.owed}
-                disabled={!storageOk}
               />
             ) : (
               <span className="text-xs text-muted">Locks after the invoice</span>

@@ -1,25 +1,26 @@
 import Link from "next/link";
-import { CloudSlash } from "@phosphor-icons/react/ssr";
 import { requirePageSession } from "@/lib/auth/guard";
-import { getLedger } from "@/lib/ledger";
+import { getLedger, type LedgerResult } from "@/lib/ledger";
 import { longDate, money, periodRange } from "@/lib/format";
 import { periodProgress } from "@/lib/periods";
-import { RailwayError } from "@/lib/railway";
+import { StoreError } from "@/lib/store";
 import { AppCard } from "./app-card";
-import { AutoSync } from "./auto-sync";
 import { GapCard } from "./gap-card";
+import { FirstLoad, LiveStatusLine } from "./live-status";
 import { LoadError } from "./load-error";
 import { Money, SectionTitle, Skeleton } from "./ui";
 
 export async function Dashboard() {
   await requirePageSession();
-  let ledger;
+  let result: LedgerResult;
   try {
-    ledger = await getLedger();
+    result = await getLedger();
   } catch (err) {
-    if (err instanceof RailwayError) return <LoadError title="Railway didn't answer" message={err.message} />;
+    if (err instanceof StoreError) return <LoadError title="Google Sheet didn't answer" message={err.message} />;
     throw err;
   }
+  const { ledger, live } = result;
+  if (!ledger) return <FirstLoad live={live} />;
 
   const visible = ledger.apps.filter((a) => !a.hidden);
   const hiddenCount = ledger.apps.length - visible.length;
@@ -29,20 +30,6 @@ export async function Dashboard() {
 
   return (
     <div className="flex flex-col gap-10">
-      <AutoSync needed={ledger.needsSync} />
-
-      {!ledger.storage.ok ? (
-        <div className="flex gap-3 rounded-2xl border border-danger/25 bg-danger-soft p-4 text-sm">
-          <CloudSlash size={20} className="mt-0.5 shrink-0 text-danger" />
-          <div>
-            <p className="font-medium text-fg">Google Sheet not connected</p>
-            <p className="mt-0.5 text-muted">
-              Costs below come straight from Railway, but client names and payments can&apos;t load or save. {ledger.storage.error}
-            </p>
-          </div>
-        </div>
-      ) : null}
-
       <div className="grid grid-cols-1 gap-10 md:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)] md:items-end md:gap-12">
       <section className="rise">
         <p className="text-sm text-muted">Total hosting cost</p>
@@ -84,6 +71,7 @@ export async function Dashboard() {
           <span className="num text-fg">{money(ledger.totals.running)}</span> so far, heading for about{" "}
           <span className="num text-fg">{money(projectedTotal)}</span> by {longDate(ledger.currentPeriod.end)}.
         </p>
+        <LiveStatusLine live={live} className="mt-3" />
       </section>
       </div>
 
@@ -104,7 +92,7 @@ export async function Dashboard() {
         {visible.length ? (
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             {visible.map((app, i) => (
-              <AppCard key={app.id} app={app} index={i + 2} storageOk={ledger.storage.ok} />
+              <AppCard key={app.id} app={app} index={i + 2} />
             ))}
           </div>
         ) : (

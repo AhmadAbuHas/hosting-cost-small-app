@@ -1,6 +1,7 @@
 import { WarningCircle } from "@phosphor-icons/react/ssr";
 import { RefreshButton } from "./refresh-button";
 
+/** The Google Sheet could not be read: nothing to show until it answers. */
 export function LoadError({ title, message }: { title: string; message: string }) {
   return (
     <div className="flex flex-col items-start gap-3 rounded-2xl border border-line bg-surface p-6">

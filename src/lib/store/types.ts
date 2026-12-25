@@ -50,16 +50,33 @@ export type CredentialRow = {
   last_used_at: string;
 };
 
+/** The last numbers read from Railway, kept so pages never wait on (or overload) Railway. */
+export type LiveRow = {
+  key: string;
+  /** JSON, see lib/live.ts. */
+  data: string;
+  fetched_at: string;
+  /** Railway asked us to wait (rate limit): no Railway call before this time. */
+  blocked_until: string;
+  /** A refresh is running until this time; others back off. */
+  lease_until: string;
+  updated_at: string;
+};
+
 export type Tables = {
   apps: AppRow;
   periods: PeriodRow;
   invoices: InvoiceRow;
   _auth: CredentialRow;
+  _live: LiveRow;
 };
 
 export type TabName = keyof Tables;
 
-export type Snapshot = { apps: AppRow[]; periods: PeriodRow[]; invoices: InvoiceRow[] };
+export type Snapshot = { apps: AppRow[]; periods: PeriodRow[]; invoices: InvoiceRow[]; live: LiveRow | null };
+
+/** Result of taking the refresh lease. `row` is the live row as it was, without its data cell. */
+export type LeaseResult = { acquired: boolean; row: Omit<LiveRow, "data"> | null };
 
 export type WriteOp = {
   [T in TabName]:
@@ -71,6 +88,8 @@ export interface StoreDriver {
   readonly name: "sheets" | "file";
   list<T extends TabName>(tabs: T[]): Promise<{ [K in T]: Tables[K][] }>;
   write(ops: WriteOp[]): Promise<void>;
+  /** Atomically marks the live row as "refresh running" for `ms`, unless someone else holds it. */
+  lease(key: string, ms: number): Promise<{ acquired: boolean; row: Record<string, unknown> | null }>;
 }
 
 export class StoreError extends Error {}

@@ -1,6 +1,8 @@
-// Hosting Costs: tiny storage API over this Google Sheet (v2).
+// Hosting Costs: tiny storage API over this Google Sheet (v3).
 // Paste this whole file into Extensions > Apps Script (Code.gs), save, run `setup` once,
 // then Deploy > Manage deployments > Edit > New version (Execute as: Me, Who has access: Anyone).
+
+const VERSION = 3;
 
 const TABS = {
   apps: ['project_id', 'name', 'client_name', 'billable_envs', 'hidden', 'created_at', 'updated_at'],
@@ -10,7 +12,11 @@ const TABS = {
   ],
   invoices: ['period_start', 'period_end', 'invoice_total', 'apps_total', 'gap', 'status', 'note', 'updated_at'],
   _auth: ['credential_id', 'public_key', 'counter', 'transports', 'device', 'created_at', 'last_used_at'],
+  // The last numbers read from Railway (one JSON cell), so pages never wait on Railway.
+  _live: ['key', 'data', 'fetched_at', 'blocked_until', 'lease_until', 'updated_at'],
 };
+
+const HIDDEN_TABS = ['_auth', '_live'];
 
 // Run once from the editor: creates or updates the tabs and prints the secret.
 function setup() {
@@ -35,7 +41,7 @@ function setup() {
   for (const sh of ss.getSheets()) {
     if (!Object.prototype.hasOwnProperty.call(TABS, sh.getName()) && sh.getLastRow() === 0) ss.deleteSheet(sh);
   }
-  ss.getSheetByName('_auth').hideSheet();
+  for (const name of HIDDEN_TABS) ss.getSheetByName(name).hideSheet();
   const props = PropertiesService.getScriptProperties();
   let secret = props.getProperty('SECRET');
   if (!secret) {
@@ -46,10 +52,10 @@ function setup() {
 }
 
 function doGet() {
-  return json({ ok: true, service: 'hosting-costs', version: 2 });
+  return json({ ok: true, service: 'hosting-costs', version: VERSION });
 }
 
-// Body: { secret, action: 'list' | 'upsert' | 'delete', tab, ... }
+// Body: { secret, action: 'list' | 'upsert' | 'delete' | 'lease', tab, ... }
 //   or: { secret, action: 'batch', ops: [{ action, tab, ... }, ...] }
 function doPost(e) {
   const lock = LockService.getScriptLock();
@@ -66,7 +72,7 @@ function doPost(e) {
     }
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const results = ops.map(op => runOp(ss, op));
-    return json(req.action === 'batch' ? { ok: true, version: 2, results } : results[0]);
+    return json(req.action === 'batch' ? { ok: true, version: VERSION, results } : results[0]);
   } catch (err) {
     return json({ ok: false, error: String(err) });
   } finally {
@@ -81,7 +87,26 @@ function runOp(ss, op) {
   if (op.action === 'list') return { ok: true, ...readRows(sh) };
   if (op.action === 'upsert') return { ok: true, ...upsertRows(sh, op.keys, op.rows) };
   if (op.action === 'delete') return { ok: true, deleted: deleteRows(sh, op.match) };
+  if (op.action === 'lease') return { ok: true, ...takeLease(sh, op.key, op.ms) };
   return { ok: false, error: 'unknown action: ' + op.action };
+}
+
+// "Only one Railway refresh at a time". Atomic because doPost holds the script lock for writes.
+// Returns the row without its (large) data cell.
+function takeLease(sh, key, ms) {
+  if (!key || !(ms > 0)) throw new Error('lease needs key and ms');
+  const data = sh.getDataRange().getValues();
+  const head = data[0].map(String);
+  const idx = data.findIndex((r, i) => i > 0 && String(r[head.indexOf('key')]) === String(key));
+  let row = null;
+  if (idx > 0) {
+    row = Object.fromEntries(head.map((h, j) => [h, data[idx][j] instanceof Date ? data[idx][j].toISOString() : data[idx][j]]));
+    delete row.data;
+  }
+  const now = Date.now();
+  if (row && row.lease_until && new Date(row.lease_until).getTime() > now) return { acquired: false, row };
+  upsertRows(sh, ['key'], [{ key: key, lease_until: new Date(now + Math.min(ms, 600000)).toISOString() }]);
+  return { acquired: true, row };
 }
 
 function readRows(sh) {

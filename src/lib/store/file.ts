@@ -9,7 +9,7 @@ const FILE = path.join(process.cwd(), ".data", "store.json");
 
 type Data = { [K in TabName]: Tables[K][] };
 
-const empty = (): Data => ({ apps: [], periods: [], invoices: [], _auth: [] });
+const empty = (): Data => ({ apps: [], periods: [], invoices: [], _auth: [], _live: [] });
 
 async function load(): Promise<Data> {
   try {
@@ -28,6 +28,13 @@ async function save(data: Data) {
 
 let queue: Promise<unknown> = Promise.resolve();
 
+/** Runs read-modify-write jobs one at a time, like the Apps Script lock. */
+function serial<T>(run: () => Promise<T>): Promise<T> {
+  const next = queue.then(run, run);
+  queue = next.catch(() => undefined);
+  return next;
+}
+
 export const fileDriver: StoreDriver = {
   name: "file",
 
@@ -39,7 +46,7 @@ export const fileDriver: StoreDriver = {
   },
 
   write(ops: WriteOp[]) {
-    const run = async () => {
+    return serial(async () => {
       const data = await load();
       for (const op of ops) {
         const rows = data[op.tab] as Record<string, unknown>[];
@@ -57,9 +64,23 @@ export const fileDriver: StoreDriver = {
         }
       }
       await save(data);
-    };
-    const next = queue.then(run, run);
-    queue = next.catch(() => undefined);
-    return next;
+    });
+  },
+
+  lease(key: string, ms: number) {
+    return serial(async () => {
+      const data = await load();
+      const rows = data._live as unknown as Record<string, unknown>[];
+      const hit = rows.find((r) => String(r.key) === key);
+      const row: Record<string, unknown> | null = hit ? { ...hit } : null;
+      if (row) delete row.data;
+      const now = Date.now();
+      if (hit && hit.lease_until && Date.parse(String(hit.lease_until)) > now) return { acquired: false, row };
+      const until = new Date(now + ms).toISOString();
+      if (hit) hit.lease_until = until;
+      else rows.push({ key, data: "", fetched_at: "", blocked_until: "", lease_until: until, updated_at: "" });
+      await save(data);
+      return { acquired: true, row };
+    });
   },
 };

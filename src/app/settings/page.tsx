@@ -4,6 +4,7 @@ import Link from "next/link";
 import { ArrowLeft, ArrowSquareOut, CheckCircle, WarningCircle } from "@phosphor-icons/react/ssr";
 import { signOut } from "@/app/actions";
 import { VisibilityControl } from "@/components/app-settings";
+import { LiveStatusLine } from "@/components/live-status";
 import { PasskeySettings } from "@/components/passkey-settings";
 import { Shell } from "@/components/shell";
 import { SectionTitle, Skeleton, buttonClass } from "@/components/ui";
@@ -33,13 +34,16 @@ export default function SettingsPage() {
 async function SettingsContent() {
   const session = await requirePageSession();
   const [ledgerResult, credentialsResult] = await Promise.allSettled([getLedger(), getCredentials()]);
-  const ledger = ledgerResult.status === "fulfilled" ? ledgerResult.value : null;
+  // getLedger only reads the sheet, so a rejection here is a sheet problem, never Railway.
+  const result = ledgerResult.status === "fulfilled" ? ledgerResult.value : null;
+  const ledger = result?.ledger ?? null;
   const devices =
     credentialsResult.status === "fulfilled"
       ? credentialsResult.value.map((c) => ({ id: c.credential_id, device: c.device, createdAt: c.created_at, lastUsedAt: c.last_used_at }))
       : [];
-  const storageOk = ledger ? ledger.storage.ok : credentialsResult.status === "fulfilled";
-  const storageError = ledger && !ledger.storage.ok ? ledger.storage.error : credentialsResult.status === "rejected" ? String(credentialsResult.reason?.message ?? "") : "";
+  const storageOk = ledgerResult.status === "fulfilled" && credentialsResult.status === "fulfilled";
+  const rejected = [ledgerResult, credentialsResult].find((r) => r.status === "rejected");
+  const storageError = rejected ? String((rejected.reason as Error | undefined)?.message ?? "") : "";
 
   return (
     <div className="mt-10 flex flex-col gap-12">
@@ -77,8 +81,11 @@ async function SettingsContent() {
               <p className="text-sm text-muted">
                 {ledger
                   ? `${ledger.workspaceName}, billing period ${periodRange(ledger.currentPeriod.start, ledger.currentPeriod.end)}`
-                  : `Not reachable: ${ledgerResult.status === "rejected" ? String(ledgerResult.reason?.message ?? "") : ""}`}
+                  : result
+                    ? "No numbers saved yet."
+                    : "Unknown until the Google Sheet answers."}
               </p>
+              {result ? <LiveStatusLine live={result.live} className="mt-1" /> : null}
             </div>
           </li>
           <li className="flex items-start gap-3 p-4">
